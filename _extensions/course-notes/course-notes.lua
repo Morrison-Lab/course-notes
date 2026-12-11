@@ -72,7 +72,11 @@ local function write_file(file, text)
   if not f then return end
   f:write(text)
   f:close()
-  os.rename(tmp, file)
+  -- On Windows a rename onto an existing file fails, so remove it first.
+  if not os.rename(tmp, file) then
+    os.remove(file)
+    os.rename(tmp, file)
+  end
 end
 
 -- The data file's text as metadata. The file is YAML, so it is read as a
