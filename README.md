@@ -64,5 +64,9 @@ The filter reads these keys of the YAML file:
 
 The file is cached in `.quarto/course-notes/` and fetched again at most once per `max-age`,
 so a site render fetches it once rather than once per page.
-With no network, a cached copy of any age is used.
-When the file cannot be read or has a mistake, the filter writes a message to stderr and leaves the page without the note, so the render still succeeds.
+A fetched file replaces the cache only if it reads as course-connections data (it has `topics` and `courses`),
+so an HTTP error page never does.
+When a fetch fails, the cached copy of any age is used, and the next attempt waits a minute.
+When there is no usable data, or the data has a mistake, the filter writes a message to stderr and leaves the page without the note, so the render still succeeds.
+
+A topic whose `url` is a site's root (`https://example.org/notes/`) does not match the site's `index.qmd`, whose address is `.../index.html`.

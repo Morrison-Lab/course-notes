@@ -64,38 +64,64 @@ local function read_file(file)
   return text
 end
 
+-- Write through a temporary file and rename it, so a render stopped mid-write
+-- never leaves a truncated copy behind.
 local function write_file(file, text)
-  local f = io.open(file, "w")
+  local tmp = file .. ".tmp"
+  local f = io.open(tmp, "w")
   if not f then return end
   f:write(text)
   f:close()
+  os.rename(tmp, file)
 end
 
--- The data file's text, fetched at most once per `max_age` seconds.
+-- The data file's text as metadata. The file is YAML, so it is read as a
+-- markdown metadata block; `-smart` keeps "--" in a URL from becoming a dash.
+local function parse(text)
+  text = text:gsub("^%s*%-%-%-[ \t]*\n", "")
+  local ok, doc = pcall(pandoc.read, "---\n" .. text .. "\n---\n", "markdown-smart")
+  if not ok then return nil end
+  local meta = doc.meta
+  -- Anything else, such as the body of a 404 page, is not the data file.
+  if not meta.topics or not meta.courses then return nil end
+  return meta
+end
+
+-- Seconds a failed fetch waits before the next page tries again: long enough
+-- that one render does not wait on the network for every page, short enough
+-- that a passing outage does not last for `max_age`.
+local RETRY = 60
+
+-- The data, fetched at most once per `max_age` seconds.
 -- The cache is named by a hash of the URL, so a changed URL never reads
--- another URL's copy. The stamp records the last attempt, failed or not, so
--- after a failure the other pages do not each wait on the network again;
--- with no network a cached copy of any age is used.
-local function fetch(url, max_age)
+-- another URL's copy. Its stamp file holds the time of the next fetch:
+-- `max_age` after a success, RETRY after a failure. Only a fetched file that
+-- parses as the data replaces the cache; otherwise a cached copy of any age
+-- is used.
+local function load(url, max_age)
   local root = quarto and quarto.project and quarto.project.directory
   local dir = root and pandoc.path.join({ root, ".quarto", "course-notes" })
   local key = pandoc.utils.sha1(url)
   local cache = dir and pandoc.path.join({ dir, key .. ".yml" })
-  local stamp_file = dir and pandoc.path.join({ dir, key .. ".time" })
+  local stamp_file = dir and pandoc.path.join({ dir, key .. ".next" })
   local text = cache and read_file(cache)
-  local stamp = stamp_file and tonumber(read_file(stamp_file) or "")
-  if not stamp or os.time() - stamp > max_age then
-    local ok, _, contents = pcall(pandoc.mediabag.fetch, url)
-    if dir then
-      pandoc.system.make_directory(dir, true)
-      write_file(stamp_file, tostring(os.time()))
-    end
-    if ok and contents then
-      text = contents
-      if cache then write_file(cache, text) end
-    end
+  local meta = text and parse(text)
+  local next_fetch = stamp_file and tonumber(read_file(stamp_file) or "")
+  if next_fetch and os.time() < next_fetch then return meta end
+  -- pandoc returns an HTTP error page's body without raising, so the body
+  -- is checked by `parse` before it is trusted.
+  local ok, _, contents = pcall(pandoc.mediabag.fetch, url)
+  local fetched = ok and contents and parse(contents)
+  if dir then pandoc.system.make_directory(dir, true) end
+  if fetched then
+    if cache then write_file(cache, contents) end
+    if stamp_file then write_file(stamp_file, tostring(os.time() + max_age)) end
+    return fetched
   end
-  return text
+  io.stderr:write("course-notes: could not fetch the data from " .. url
+    .. (meta and "; using the cached copy\n" or "\n"))
+  if stamp_file then write_file(stamp_file, tostring(os.time() + RETRY)) end
+  return meta
 end
 
 -- This page's published address, from `site-url` and the page's path.
@@ -119,8 +145,10 @@ end
 -- data order, leaving out the course the notes serve (role "this").
 local function related_courses(meta, mine)
   local by_topic, by_course, this = {}, {}, {}
-  for _, t in ipairs(meta.topics or {}) do by_topic[str(t.id)] = t end
-  for _, c in ipairs(meta.courses or {}) do
+  for _, t in ipairs(meta.topics) do
+    if t.id then by_topic[str(t.id)] = t end
+  end
+  for _, c in ipairs(meta.courses) do
     by_course[str(c.id)] = c
     if c.role and str(c.role) == "this" then this[str(c.id)] = true end
   end
@@ -162,14 +190,13 @@ local function add_note(doc)
   if not here then return nil end
   local url = setting(opts, "data", DATA_URL)
   local max_age = tonumber(setting(opts, "max-age", "")) or MAX_AGE
-  local text = fetch(url, max_age)
-  if not text then
-    warn("could not read " .. url)
+  local meta = load(url, max_age)
+  if not meta then
+    warn("no course-connections data from " .. url)
     return nil
   end
-  local meta = pandoc.read("---\n" .. text .. "\n---\n", "markdown").meta
   local mine = {}
-  for _, t in ipairs(meta.topics or {}) do
+  for _, t in ipairs(meta.topics) do
     if t.url and t.id then
       local turl = str(t.url)
       if turl == here or turl:sub(1, #here + 1) == here .. "#" then
